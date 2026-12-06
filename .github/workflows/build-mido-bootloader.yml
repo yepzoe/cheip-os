@@ -1,0 +1,108 @@
+name: Build lk1st for Redmi Note 4X (mido)
+
+on:
+  workflow_dispatch:
+    inputs:
+      fastboot_window:
+        description: "Fastboot auto-boot window (ms)"
+        required: true
+        default: "6000"
+        type: string
+      display:
+        description: "Display mode (cont-splash or panel name)"
+        required: true
+        default: "cont-splash"
+        type: choice
+        options:
+          - cont-splash
+
+permissions:
+  contents: write
+
+env:
+  DEVICE: xiaomi,mido
+  DTB_HINT: msm8953-xiaomi-mido
+  CHEIP_FASTBOOT_WINDOW: ${{ github.event.inputs.fastboot_window || '6000' }}
+  LK2ND_DISPLAY: ${{ github.event.inputs.display || 'cont-splash' }}
+
+jobs:
+  lk1st-mido:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-arm-none-eabi device-tree-compiler
+
+      - name: Clone lk2nd and apply Cheip patch
+        run: |
+          git clone --depth 1 https://github.com/Mainline4Lumia/lk2nd lk2nd
+          cd lk2nd
+          git apply ../lk/cheip-sd.patch
+
+      - name: Build lk1st-msm8953 for mido
+        id: build
+        timeout-minutes: 15
+        continue-on-error: true
+        run: |
+          cd lk2nd
+          make TOOLCHAIN_PREFIX=arm-none-eabi- lk1st-msm8953 \
+            LK2ND_COMPATIBLE="xiaomi,mido" \
+            LK2ND_DTB_HINT="msm8953-xiaomi-mido" \
+            LK2ND_DISPLAY="${{ env.LK2ND_DISPLAY }}" \
+            LK2ND_SIMPLEFB_DEFAULT="keep" \
+            LK2ND_RAMOOPS_DEFAULT="1" \
+            CHEIP_FASTBOOT_WINDOW="${{ env.CHEIP_FASTBOOT_WINDOW }}" \
+            -j"$(nproc)"
+
+      - name: Copy bootloader artifacts
+        if: steps.build.outcome == 'success'
+        run: |
+          mkdir -p boot
+          cp lk2nd/build-lk1st-msm8953/lk_s.elf boot/emmc_appsboot.mbn
+          curl -fsSL -o boot/BootShim.efi https://github.com/imbushuo/boot-shim/releases/download/elf-loader-pre3/BootShim.efi
+          ls -la boot/
+
+      - name: Upload bootloader artifact
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mido-bootloader
+          path: boot/
+          retention-days: 30
+
+      - name: Create release with bootloader
+        if: steps.build.outcome == 'success'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: mido-bootloader-${{ github.run_number }}
+          name: "mido lk1st bootloader #${{ github.run_number }}"
+          body: |
+            **lk1st bootloader for Redmi Note 4X (mido, MSM8953)**
+
+            Built from: Mainline4Lumia/lk2nd + cheip-sd.patch
+
+            - `emmc_appsboot.mbn` — lk1st bootloader (flash to `abl` partition)
+            - `BootShim.efi` — EFI shim for UEFI chainloading
+
+            **Build parameters:**
+            - LK2ND_COMPATIBLE: xiaomi,mido
+            - LK2ND_DTB_HINT: msm8953-xiaomi-mido
+            - LK2ND_DISPLAY: ${{ env.LK2ND_DISPLAY }}
+            - CHEIP_FASTBOOT_WINDOW: ${{ env.CHEIP_FASTBOOT_WINDOW }}ms
+            - MEMBASE: 0x8F600000
+            - BASE_ADDR: 0x80000000
+            - SCRATCH_ADDR: 0xA0100000
+            - SCRATCH_SIZE: 510MB
+          files: |
+            boot/emmc_appsboot.mbn
+            boot/BootShim.efi
+
+      - name: Build failed — show error
+        if: steps.build.outcome != 'success'
+        run: |
+          echo "::error::lk1st build failed. Check the logs above."
+          exit 1
